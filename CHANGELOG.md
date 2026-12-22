@@ -240,23 +240,24 @@
   - Writing to the null device (e.g. `/dev/null`) no longer asks whether to overwrite it.
   - Tests time out after 120 seconds with `pytest-timeout`, so a hang fails quickly in CI.
 
-[Unreleased]
+[21/12/2026]
 
-- Fixed Rich markup parsing/crashes when filenames or descriptions contain square brackets (e.g. `[1080p]`, `[red]`, `[/tag]`).
-- Fixed `stdin` input detection for multi-input commands (e.g. `-i cover.jpg -i -`), added support for `pipe` and `/dev/stdin`, and kept graceful `q` shutdown working for non-stdin pipe file descriptors such as `pipe:3`.
-- Fixed `FfmpegCommandError` detection when FFmpeg 9+ refuses to overwrite an existing output file under `-n` (which now exits with `AVERROR(EEXIST)` instead of `0`).
-- Fixed `TqdmDisplay` bypassing `mininterval=0.5` throttling and EMA rate/ETA calculation, removed the hardcoded 80-column width cap in favour of `dynamic_ncols=True`, and deferred creating the tqdm bar until entering the context manager.
-- Improved duration detection:
-  - Explicit output limits (`-t`, `-to`, and `-frames:v`/`-vframes` with `-r`) now produce an expected duration even when the input duration is unknown (e.g. `lavfi`, capture devices, streams or standard input).
-  - Positive `-sseof` values are no longer treated as negative offsets.
-  - FFprobe now falls back to stream-level `duration` / `DURATION` tags and `r_frame_rate` when container-level metadata is missing.
-  - Concat list probing now caches duplicate entries, enforces a shared timeout across all entries, and no longer mistakes the first entry's stream duration tag for the total duration.
-  - Suppressed spurious "Could not determine the duration" warnings when `-t` or `-shortest` resolves the duration.
-- Improved input/output same-file validation to compare resolved paths (catching e.g. `./video.mp4` vs `video.mp4`), and stripped URL query parameters/fragments from display names and default log filenames.
-- Hardened process and resource handling: log files are opened inside `ExitStack` within `run()`'s `try` block (wrapping open errors in `FfmpegProcessError`), `use_tqdm` validates `tqdm` availability on attribute assignment, and Linux `prctl` calls are cached with explicit argument types.
-- `command` now accepts any sequence of `str` or `os.PathLike` arguments (such as `pathlib.Path` objects and tuples).
-- Added `run(timeout=...)` (raising `FfmpegProcessTimeoutError`) and thread-safe `process.cancel()` (raising `FfmpegProcessInterruptedError`).
-- Added `estimated_size_mb` and `eta_secs` properties to `FfmpegProgress`, and `TextDisplay` now prints the final output size on completion.
-- Added an optional `description` parameter and read-only `duration_secs` and `log_file` properties to `FfmpegProcess`.
-- `duration_override` now only prints a duration message when `print_detected_duration=True` (and `quiet=False`).
-- Changed `FfmpegLogLevel` to a `StrEnum` and exported `FfmpegProcessTimeoutError`, `ProgressCallback` and `ProgressHandler` from the package root.
+- [v7.2.0]
+  - Fixed Rich markup parsing/crashes when filenames or descriptions contain square brackets (e.g. `[1080p]`, `[red]`, `[/tag]`).
+  - Fixed `stdin` input detection for multi-input commands (e.g. `-i cover.jpg -i -`), added support for `pipe` and `/dev/stdin`, and kept graceful `q` shutdown working for non-stdin pipe file descriptors such as `pipe:3`.
+  - Fixed `FfmpegCommandError` detection when FFmpeg 9+ refuses to overwrite an existing output file under `-n` (which now exits with `AVERROR(EEXIST)` instead of `0`).
+  - Fixed `TqdmDisplay` bypassing `mininterval=0.5` throttling and EMA rate/ETA calculation, removed the hardcoded 80-column width cap in favour of `dynamic_ncols=True`, and deferred creating the tqdm bar until entering the context manager.
+  - Improved duration detection:
+    - Explicit output limits (`-t`, `-to`, and `-frames:v`/`-vframes` with `-r`) now produce an expected duration even when the input duration is unknown (e.g. `lavfi`, capture devices, streams or standard input).
+    - Positive `-sseof` values are no longer treated as negative offsets.
+    - FFprobe now falls back to stream-level `duration` / `DURATION` tags and `r_frame_rate` when container-level metadata is missing.
+    - Concat list probing now caches duplicate entries, enforces a shared timeout across all entries, and no longer mistakes the first entry's stream duration tag for the total duration.
+    - Suppressed spurious "Could not determine the duration" warnings when `-t` or `-shortest` resolves the duration.
+  - Improved input/output same-file validation to compare resolved paths (catching e.g. `./video.mp4` vs `video.mp4`), and stripped URL query parameters/fragments from display names and default log filenames.
+  - Hardened process and resource handling: log files are opened inside `ExitStack` within `run()`'s `try` block (wrapping open errors in `FfmpegProcessError`), `use_tqdm` validates `tqdm` availability on attribute assignment, and Linux `prctl` calls are cached with explicit argument types.
+  - `command` now accepts any sequence of `str` or `os.PathLike` arguments (such as `pathlib.Path` objects and tuples).
+  - Added `run(timeout=...)` (raising `FfmpegProcessTimeoutError`) and thread-safe `process.cancel()` (raising `FfmpegProcessInterruptedError`).
+  - Added `estimated_size_mb` and `eta_secs` properties to `FfmpegProgress`, and `TextDisplay` now prints the final output size on completion.
+  - Added an optional `description` parameter and read-only `duration_secs` and `log_file` properties to `FfmpegProcess`.
+  - `duration_override` now only prints a duration message when `print_detected_duration=True` (and `quiet=False`).
+  - Changed `FfmpegLogLevel` to a `StrEnum` and exported `FfmpegProcessTimeoutError`, `ProgressCallback` and `ProgressHandler` from the package root.

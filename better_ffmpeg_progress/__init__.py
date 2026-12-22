@@ -1,4 +1,4 @@
-__version__ = "7.1.0"
+__version__ = "7.2.0"
 
 from .better_ffmpeg_progress import FfmpegProcess, ProgressCallback, ProgressHandler
 from .enums import FfmpegLogLevel
