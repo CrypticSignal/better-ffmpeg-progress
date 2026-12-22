@@ -1,11 +1,12 @@
-__version__ = "7.1.0"
+__version__ = "7.2.0"
 
-from .better_ffmpeg_progress import FfmpegProcess
+from .better_ffmpeg_progress import FfmpegProcess, ProgressCallback, ProgressHandler
 from .enums import FfmpegLogLevel
 from .exceptions import (
     FfmpegCommandError,
     FfmpegProcessError,
     FfmpegProcessInterruptedError,
+    FfmpegProcessTimeoutError,
     FfmpegProcessUserCancelledError,
 )
 from .models import FfmpegProgress, FfmpegResult
@@ -20,4 +21,7 @@ __all__ = [
     "FfmpegCommandError",
     "FfmpegProcessUserCancelledError",
     "FfmpegProcessInterruptedError",
+    "FfmpegProcessTimeoutError",
+    "ProgressCallback",
+    "ProgressHandler",
 ]

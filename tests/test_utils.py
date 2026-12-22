@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from better_ffmpeg_progress import FfmpegCommandError
 from better_ffmpeg_progress.utils import (
     build_failure_message,
     estimate_final_size_mb,
@@ -18,11 +19,15 @@ from better_ffmpeg_progress.utils import (
     is_lavfi_input,
     is_local_file_input,
     is_null_device,
+    is_pipe_input,
+    is_stdin_input,
+    normalize_command,
     parse_ffmpeg_time,
     parse_frame_rate,
     probe_media,
     read_progress,
     truncate_filename,
+    validate_ffmpeg_command,
     writes_to_stdout,
 )
 
@@ -332,3 +337,175 @@ def test_concat_list_with_missing_file(tmp_path: Path):
 def test_infinite_duration_is_unknown():
     command = ["ffmpeg", "-stream_loop", "-1", "-i", "in.mp4", "out.mp4"]
     assert get_expected_output_duration(command, math.inf) is None
+
+
+@pytest.mark.parametrize(
+    "value, expected_stdin, expected_pipe",
+    [
+        ("-", True, True),
+        ("pipe", True, True),
+        ("pipe:", True, True),
+        ("pipe:0", True, True),
+        ("/dev/stdin", True, True),
+        ("pipe:3", False, True),
+        ("in.mp4", False, False),
+    ],
+)
+def test_stdin_and_pipe_classification(value, expected_stdin, expected_pipe):
+    assert is_stdin_input(value) is expected_stdin
+    assert is_pipe_input(value) is expected_pipe
+
+
+def test_normalize_command_accepts_pathlike_and_rejects_invalid(tmp_path: Path):
+    cmd = ("ffmpeg", "-i", tmp_path / "in.mp4", tmp_path / "out.mp4")
+    assert normalize_command(cmd) == [
+        "ffmpeg",
+        "-i",
+        str(tmp_path / "in.mp4"),
+        str(tmp_path / "out.mp4"),
+    ]
+    with pytest.raises(TypeError, match="str or PathLike"):
+        normalize_command(["ffmpeg", 123])  # type: ignore[list-item]
+    with pytest.raises(TypeError, match="str or PathLike"):
+        normalize_command(["ffmpeg", b"-i"])  # type: ignore[list-item]
+
+
+def test_validate_ffmpeg_command_errors_and_same_path(tmp_path: Path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    video = tmp_path / "video.mp4"
+    video.touch()
+    fake_ffmpeg = str(tmp_path / "ffmpeg")
+    if sys.platform != "win32":
+        _make_executable(Path(fake_ffmpeg), "exit 0")
+    else:
+        ffmpeg_in_path = shutil.which("ffmpeg")
+        if not ffmpeg_in_path:
+            pytest.skip("FFmpeg is required")
+        fake_ffmpeg = ffmpeg_in_path
+
+    with pytest.raises(FfmpegCommandError, match="cannot be empty"):
+        validate_ffmpeg_command([])
+    with pytest.raises(FfmpegCommandError, match="not found"):
+        validate_ffmpeg_command(["no_such_ffmpeg_binary", "-i", "a.mp4", "b.mp4"])
+    with pytest.raises(FfmpegCommandError, match="must include the input flag"):
+        validate_ffmpeg_command([fake_ffmpeg, "video.mp4", "out.mp4"])
+    with pytest.raises(FfmpegCommandError, match="No input file specified"):
+        validate_ffmpeg_command([fake_ffmpeg, "-i"])
+    with pytest.raises(FfmpegCommandError, match="looks like an option flag"):
+        validate_ffmpeg_command([fake_ffmpeg, "-i", "-y", "out.mp4"])
+    with pytest.raises(FfmpegCommandError, match="No output file specified"):
+        validate_ffmpeg_command([fake_ffmpeg, "-i", str(video)])
+
+    # Equivalent paths to the same file (e.g. ./video.mp4 vs video.mp4) are rejected.
+    with pytest.raises(FfmpegCommandError, match="cannot be the same"):
+        validate_ffmpeg_command([fake_ffmpeg, "-i", "./video.mp4", "video.mp4"])
+    with pytest.raises(FfmpegCommandError, match="cannot be the same"):
+        validate_ffmpeg_command([fake_ffmpeg, "-i", video, str(video)])
+
+
+@pytest.mark.parametrize(
+    "args, expected",
+    [
+        (["-f", "lavfi", "-i", "testsrc2", "-t", "30", "out.mp4"], 30.0),
+        (["-f", "lavfi", "-i", "testsrc2", "-to", "20", "out.mp4"], 20.0),
+        (["-f", "lavfi", "-i", "testsrc2", "-frames:v", "150", "-r", "30", "out.mp4"], 5.0),
+        (["-f", "lavfi", "-i", "testsrc2", "-ss", "5", "-t", "12", "out.mp4"], 12.0),
+        (["-f", "lavfi", "-i", "testsrc2", "out.mp4"], None),
+    ],
+)
+def test_unknown_input_duration_with_explicit_limits(args, expected):
+    result = get_expected_output_duration(["ffmpeg", *args], None)
+    assert result == (pytest.approx(expected) if expected is not None else None)
+
+
+def test_positive_sseof_falls_back_to_input_duration():
+    command = ["ffmpeg", "-sseof", "5", "-i", "in.mp4", "out.mp4"]
+    assert get_expected_output_duration(command, 100.0) == pytest.approx(100.0)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Uses shell scripts")
+def test_ffprobe_stream_duration_and_r_frame_rate_fallback(tmp_path: Path):
+    stream_dur = (
+        '{"streams": [{"codec_type": "video", "avg_frame_rate": "0/0", '
+        '"r_frame_rate": "30000/1001", "duration": "15.5"}], "format": {}}'
+    )
+    ffprobe = _make_executable(tmp_path / "ffprobe_stream", f"echo '{stream_dur}'")
+    info = probe_media("in.mkv", ffprobe=str(ffprobe))
+    assert info.duration == pytest.approx(15.5)
+    assert info.frame_rate == pytest.approx(30000 / 1001)
+
+    tag_dur = (
+        '{"streams": [{"codec_type": "audio", '
+        '"tags": {"DURATION": "00:01:30.250000000"}}], "format": {}}'
+    )
+    ffprobe_tag = _make_executable(tmp_path / "ffprobe_tag", f"echo '{tag_dur}'")
+    assert probe_media("in.webm", ffprobe=str(ffprobe_tag)).duration == pytest.approx(90.25)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Uses shell scripts")
+def test_concat_caches_duplicate_entries_and_bounds_total_timeout(tmp_path: Path):
+    calls_file = tmp_path / "calls.txt"
+    ffprobe = _make_executable(
+        tmp_path / "ffprobe_count",
+        f'for arg; do last="$arg"; done\n'
+        f'case "$last" in\n'
+        f'  *.txt) echo "{{}}" ;;\n'
+        f'  *) echo x >> "{calls_file}"; echo \'{{"format": {{"duration": "5"}}}}\' ;;\n'
+        f"esac",
+    )
+    list_file = tmp_path / "list.txt"
+    list_file.write_text("file 'same.mp4'\nfile 'same.mp4'\nfile 'same.mp4'\n", encoding="utf-8")
+    duration = get_media_duration(
+        str(list_file), ffprobe=str(ffprobe), input_options=["-f", "concat"]
+    )
+    assert duration == pytest.approx(15.0)
+    # The duplicate file should only be probed once.
+    assert len(calls_file.read_text(encoding="utf-8").splitlines()) == 1
+
+    # Cumulative timeout across multiple distinct slow entries.
+    slow_ffprobe = _make_executable(
+        tmp_path / "ffprobe_slow",
+        'for arg; do last="$arg"; done\n'
+        'case "$last" in\n'
+        '  *.txt) echo "{}" ;;\n'
+        '  *) sleep 0.25; echo \'{"format": {"duration": "5"}}\' ;;\n'
+        "esac",
+    )
+    slow_list = tmp_path / "slow.txt"
+    slow_list.write_text("file 'a.mp4'\nfile 'b.mp4'\nfile 'c.mp4'\n", encoding="utf-8")
+    assert (
+        get_media_duration(
+            str(slow_list), ffprobe=str(slow_ffprobe), timeout=0.35, input_options=["-f", "concat"]
+        )
+        is None
+    )
+
+
+def test_refused_to_overwrite(tmp_path: Path):
+    import errno
+
+    from better_ffmpeg_progress.better_ffmpeg_progress import _refused_to_overwrite
+
+    cmd_n = ["ffmpeg", "-n", "-i", "in.mp4", "out.mp4"]
+    cmd_y = ["ffmpeg", "-y", "-i", "in.mp4", "out.mp4"]
+    empty_log = tmp_path / "empty.txt"
+    empty_log.write_text("", encoding="utf-8")
+
+    # Older FFmpeg exits with 0 without reporting progress.
+    assert _refused_to_overwrite(0, False, cmd_n, empty_log)
+    assert not _refused_to_overwrite(0, True, cmd_n, empty_log)
+    assert not _refused_to_overwrite(0, False, cmd_y, empty_log)
+
+    # Newer FFmpeg (e.g. FFmpeg 9+) exits with AVERROR(EEXIST).
+    assert _refused_to_overwrite(-errno.EEXIST, False, cmd_n, empty_log)
+    assert _refused_to_overwrite((-errno.EEXIST) & 0xFF, False, cmd_n, empty_log)
+    assert _refused_to_overwrite((-errno.EEXIST) & 0xFFFFFFFF, False, cmd_n, empty_log)
+
+    # Fallback on log message if exit code differs.
+    exists_log = tmp_path / "exists.txt"
+    exists_log.write_text("Error opening output files: File exists\n", encoding="utf-8")
+    assert _refused_to_overwrite(1, False, cmd_n, exists_log)
+
+    other_log = tmp_path / "other.txt"
+    other_log.write_text("Unknown encoder 'no_such_encoder'\n", encoding="utf-8")
+    assert not _refused_to_overwrite(1, False, cmd_n, other_log)

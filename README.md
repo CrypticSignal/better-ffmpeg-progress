@@ -13,7 +13,7 @@ Better FFmpeg Progress outputs something like:
 ⠏ Processing abc.webm (5.50 MB / ~23.91 MB) ━━━━━━━━━╺━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━  23% 0:00:04 00:15
 ```
 Where:
-- `Processing abc.webm` is the description of the progresss bar. Filenames longer than 60 characters are truncated.
+- `Processing abc.webm` is the description of the progress bar. Filenames longer than 60 characters are truncated.
 - `(5.50 MB / ~23.91 MB)` is the current output size and the estimated final output size.
 - `23%` is the percentage progress.
 - `0:00:04` is the time elapsed.
@@ -123,7 +123,7 @@ print(f"Encoded {result.processed_secs:.0f} seconds in {result.elapsed_secs:.1f}
 By default, the FFmpeg log file is named after the source, e.g. `lavfi_testsrc2_ffmpeg_log.txt`.
 
 ## Optional Arguments
-An instance of `FfmpegProcess` accepts the following optional arguments:
+An instance of `FfmpegProcess` accepts a sequence of `str` or `os.PathLike` arguments (such as `pathlib.Path`) for `command`, plus the following optional arguments:
 * `ffmpeg_log_level` — Set a value for FFmpeg's `-loglevel` option. Default: `"verbose"`.
 * `ffmpeg_log_file` — Filepath or file-like object to which FFmpeg stderr will be written. Default: `<input filename>_ffmpeg_log.txt`.
 * `print_detected_duration` — Print the detected duration. Default: `False`.
@@ -133,12 +133,16 @@ An instance of `FfmpegProcess` accepts the following optional arguments:
 * `quiet` — Do not show a progress bar or status messages. Default: `False`.
 * `progress_callback` — A function to call each time FFmpeg reports its progress. See [Progress callback](#progress-callback). Default: `None`.
 * `delete_log_on_success` — Delete the FFmpeg log file if FFmpeg succeeds. Default: `False`.
-* `on_progress` — Like `progress_callback`, but called with an `FfmpegProgress` that also has the speed, frames per second and more. See [Progress callback](#progress-callback). Default: `None`.
+* `on_progress` — Like `progress_callback`, but called with an `FfmpegProgress` that also has the speed, frames per second, ETA, estimated final size and more. See [Progress callback](#progress-callback). Default: `None`.
+* `description` — Optional custom label for the progress bar instead of `"Processing '<filename>'"`. Default: `None`.
 
 Creating an `FfmpegProcess` only validates the command. FFprobe is run, and you are asked whether to overwrite an existing output file, when `run()` is called.
 
-The `run` method accepts the following optional argument:
+The `run` method accepts the following optional arguments:
 * `print_command` — Print the FFmpeg command being executed. Default: `False`.
+* `timeout` — Maximum number of seconds to allow FFmpeg to run before stopping it and raising `FfmpegProcessTimeoutError`. Default: `None`.
+
+To cancel a running `FfmpegProcess` from another thread (e.g. from a GUI cancel button), call `process.cancel()`. FFmpeg is stopped gracefully if possible, and `run()` raises `FfmpegProcessInterruptedError`.
 
 ### The result of `run()`
 If FFmpeg succeeds, `run()` returns an `FfmpegResult`. Capturing it is optional, so `process.run()` without assigning the result is fine. If FFmpeg fails, an exception is raised instead (see [Errors](#errors)). The result has these attributes:
@@ -176,7 +180,7 @@ FfmpegProcess(command, quiet=True, progress_callback=on_progress).run()
 ```
 If the callback raises an exception, FFmpeg is stopped and the exception is propagated by `run()`.
 
-For more detail, pass a function as `on_progress` instead. It is called with an `FfmpegProgress`, which has these attributes: `secs`, `duration_secs`, `size_mb`, `percentage` (`None` if the duration is unknown), `speed` (e.g. `2.5` for 2.5x real time), `fps`, `frame` and `bitrate_kbps`. Values that FFmpeg has not reported (yet) are `None`.
+For more detail, pass a function as `on_progress` instead. It is called with an `FfmpegProgress`, which has these attributes: `secs`, `duration_secs`, `size_mb`, `percentage` (`None` if the duration is unknown), `estimated_size_mb`, `eta_secs`, `speed` (e.g. `2.5` for 2.5x real time), `fps`, `frame` and `bitrate_kbps`. Values that FFmpeg has not reported (yet) are `None`.
 ```python
 from better_ffmpeg_progress import FfmpegProcess, FfmpegProgress
 
@@ -192,7 +196,7 @@ All exceptions raised by the package are subclasses of `FfmpegProcessError`, whi
 * `returncode` — FFmpeg's exit code, or `None` if FFmpeg was not started or had not exited.
 * `log_file` — The path or file object that FFmpeg's log was written to.
 
-Pressing Ctrl+C raises `FfmpegProcessInterruptedError`. FFmpeg is first asked to stop the way pressing `q` does, so it can finish writing the output file, e.g. an MP4 file stays playable. If it does not stop within 5 seconds, it is terminated.
+Pressing Ctrl+C or calling `process.cancel()` raises `FfmpegProcessInterruptedError`. Exceeding `run(timeout=...)` raises `FfmpegProcessTimeoutError`. In both cases, FFmpeg is first asked to stop the way pressing `q` does, so it can finish writing the output file, e.g. an MP4 file stays playable. If it does not stop within 5 seconds, it is terminated.
 
 FFmpeg runs in its own process group, so it is not stopped by signals sent to your program's group. On Linux, it is sent `SIGTERM` if your program exits without stopping it, e.g. if it is killed with `SIGKILL`. On macOS and Windows, FFmpeg keeps running in that case.
 
@@ -213,6 +217,7 @@ FFprobe is looked for next to the FFmpeg executable first (e.g. `/opt/ffmpeg/bin
 Input options that change how the input is read (`-f`, `-framerate`, `-pattern_type`, `-start_number`, `-safe` and `-protocol_whitelist`) are passed to FFprobe, so e.g. the duration of an image sequence with `-framerate` is correct.
 
 For the [concat demuxer](https://ffmpeg.org/ffmpeg-formats.html#concat-1) (`-f concat -i list.txt`), FFprobe cannot detect the total duration, so the list file is read and the durations of its files are added up, taking `inpoint`, `outpoint` and `duration` into account.
+
 ## Limitations
 - Progress is calculated from the duration of the first input (the first `-i`), or the shortest input with `-shortest`.
 - The last argument of the command is treated as the output file, e.g. when checking whether it already exists. With multiple outputs, only the last one is checked before FFmpeg runs. If another output already exists, FFmpeg does not run and `FfmpegCommandError` is raised, unless `overwrite=True` or `-y` is used.

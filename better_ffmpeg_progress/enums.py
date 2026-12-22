@@ -1,7 +1,7 @@
-from enum import Enum
+from enum import StrEnum
 
 
-class FfmpegLogLevel(Enum):
+class FfmpegLogLevel(StrEnum):
     QUIET = "quiet"
     PANIC = "panic"
     FATAL = "fatal"
