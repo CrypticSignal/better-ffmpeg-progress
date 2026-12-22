@@ -479,3 +479,33 @@ def test_concat_caches_duplicate_entries_and_bounds_total_timeout(tmp_path: Path
         )
         is None
     )
+
+
+def test_refused_to_overwrite(tmp_path: Path):
+    import errno
+
+    from better_ffmpeg_progress.better_ffmpeg_progress import _refused_to_overwrite
+
+    cmd_n = ["ffmpeg", "-n", "-i", "in.mp4", "out.mp4"]
+    cmd_y = ["ffmpeg", "-y", "-i", "in.mp4", "out.mp4"]
+    empty_log = tmp_path / "empty.txt"
+    empty_log.write_text("", encoding="utf-8")
+
+    # Older FFmpeg exits with 0 without reporting progress.
+    assert _refused_to_overwrite(0, False, cmd_n, empty_log)
+    assert not _refused_to_overwrite(0, True, cmd_n, empty_log)
+    assert not _refused_to_overwrite(0, False, cmd_y, empty_log)
+
+    # Newer FFmpeg (e.g. FFmpeg 9+) exits with AVERROR(EEXIST).
+    assert _refused_to_overwrite(-errno.EEXIST, False, cmd_n, empty_log)
+    assert _refused_to_overwrite((-errno.EEXIST) & 0xFF, False, cmd_n, empty_log)
+    assert _refused_to_overwrite((-errno.EEXIST) & 0xFFFFFFFF, False, cmd_n, empty_log)
+
+    # Fallback on log message if exit code differs.
+    exists_log = tmp_path / "exists.txt"
+    exists_log.write_text("Error opening output files: File exists\n", encoding="utf-8")
+    assert _refused_to_overwrite(1, False, cmd_n, exists_log)
+
+    other_log = tmp_path / "other.txt"
+    other_log.write_text("Unknown encoder 'no_such_encoder'\n", encoding="utf-8")
+    assert not _refused_to_overwrite(1, False, cmd_n, other_log)

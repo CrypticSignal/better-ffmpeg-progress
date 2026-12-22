@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import math
 import os
 import re
@@ -95,6 +96,31 @@ def _parse_positive_float(value: Any, name: str) -> float:
     if not math.isfinite(parsed) or parsed <= 0:
         raise ValueError(f"{name} must be a finite number greater than 0")
     return parsed
+
+
+def _is_eexist_returncode(returncode: int) -> bool:
+    """Returns True if returncode matches FFmpeg's AVERROR(EEXIST) exit code."""
+    eexist = errno.EEXIST
+    return returncode in (-eexist, (-eexist) & 0xFF, (-eexist) & 0xFFFFFFFF)
+
+
+def _refused_to_overwrite(
+    returncode: int,
+    reported_progress: bool,
+    ffmpeg_command: Sequence[str],
+    log_file: object,
+) -> bool:
+    """
+    Returns True if FFmpeg refused to overwrite an existing output file because of "-n".
+    Older FFmpeg versions exit with 0 without reporting progress; newer versions (e.g. FFmpeg 9+)
+    exit with AVERROR(EEXIST) (-17 / 239) and log "File exists".
+    """
+    if reported_progress or "-n" not in ffmpeg_command:
+        return False
+    if returncode == 0 or _is_eexist_returncode(returncode):
+        return True
+    failure_msg = build_failure_message(log_file)
+    return "File exists" in failure_msg or "already exists" in failure_msg
 
 
 def _input_display_name(input_file: str) -> str:
@@ -570,10 +596,8 @@ class FfmpegProcess:
                         self._on_progress(progress)
                 returncode = process.wait()
                 elapsed_secs = time.monotonic() - start_time
-                # With -n, FFmpeg exits with code 0 without processing anything if an output
-                # file already exists. When FFmpeg does run, it always reports its progress.
-                refused_to_overwrite = (
-                    returncode == 0 and not reported_progress and "-n" in ffmpeg_command
+                refused_to_overwrite = _refused_to_overwrite(
+                    returncode, reported_progress, ffmpeg_command, self._ffmpeg_log_file
                 )
                 if (
                     returncode == 0
