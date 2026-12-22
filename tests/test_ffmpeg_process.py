@@ -2,6 +2,7 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -11,6 +12,8 @@ from better_ffmpeg_progress import (
     FfmpegCommandError,
     FfmpegProcess,
     FfmpegProcessError,
+    FfmpegProcessInterruptedError,
+    FfmpegProcessTimeoutError,
     FfmpegProgress,
     FfmpegResult,
 )
@@ -420,3 +423,262 @@ process.run()
             break
         assert time.monotonic() < deadline, "FFmpeg kept running after Python was killed"
         time.sleep(0.1)
+
+
+def test_pathlike_command_and_public_properties(input_file: Path, tmp_path: Path):
+    output_file = tmp_path / "output.mkv"
+    log_file = tmp_path / "log.txt"
+    process = FfmpegProcess(
+        ("ffmpeg", "-i", input_file, "-c", "copy", output_file),
+        ffmpeg_log_file=log_file,
+    )
+    assert process.duration_secs is None
+    assert process.log_file == log_file
+    result = process.run()
+    assert process.duration_secs == pytest.approx(2, abs=0.2)
+    assert result.duration_secs == process.duration_secs
+    assert output_file.stat().st_size > 0
+
+
+def test_bracketed_filename_succeeds_with_rich(input_file: Path, tmp_path: Path, capsys):
+    bracketed = tmp_path / "[1080p] [red]movie [b]clip.mkv"
+    shutil.copyfile(input_file, bracketed)
+    output_file = tmp_path / "out.mkv"
+    result = FfmpegProcess(
+        ["ffmpeg", "-i", bracketed, "-c", "copy", output_file],
+        ffmpeg_log_file=tmp_path / "log.txt",
+    ).run()
+    assert result.output_size_mb > 0
+    assert "[1080p] [red]movie [b]clip.mkv" in capsys.readouterr().out
+
+
+def test_url_query_params_stripped_from_log_filename(monkeypatch, tmp_path: Path):
+    monkeypatch.chdir(tmp_path)
+    process = FfmpegProcess(
+        ["ffmpeg", "-i", "https://example.com/path/clip.mp4?token=secret123&sig=abc", "out.mp4"]
+    )
+    assert process.log_file == Path("clip.mp4_ffmpeg_log.txt")
+    assert "secret123" not in str(process.log_file)
+
+
+def test_lavfi_with_t_option_detects_duration_without_warning(tmp_path: Path, caplog):
+    with caplog.at_level("WARNING", logger="better_ffmpeg_progress"):
+        result = FfmpegProcess(
+            [
+                "ffmpeg",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=32x32:rate=10",
+                "-t",
+                "1",
+                "-f",
+                "null",
+                "-",
+            ],
+            ffmpeg_log_file=tmp_path / "log.txt",
+        ).run()
+    assert result.duration_secs == pytest.approx(1.0)
+    assert not caplog.records
+
+
+def test_shortest_with_lavfi_does_not_warn(input_file: Path, tmp_path: Path, caplog):
+    with caplog.at_level("WARNING", logger="better_ffmpeg_progress"):
+        result = FfmpegProcess(
+            [
+                "ffmpeg",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=black:size=32x32:rate=10",
+                "-i",
+                str(input_file),
+                "-shortest",
+                "-f",
+                "null",
+                "-",
+            ],
+            ffmpeg_log_file=tmp_path / "log.txt",
+        ).run()
+    assert result.duration_secs == pytest.approx(2.0, abs=0.2)
+    assert not caplog.records
+
+
+def test_duration_override_only_prints_when_requested(tmp_path: Path, capsys):
+    cmd = ["ffmpeg", "-f", "lavfi", "-i", "testsrc2=duration=1:size=32x32", "-f", "null", "-"]
+    FfmpegProcess(cmd, ffmpeg_log_file=tmp_path / "log1.txt", duration_override=1).run()
+    assert "Using duration override" not in capsys.readouterr().out
+
+    FfmpegProcess(
+        cmd,
+        ffmpeg_log_file=tmp_path / "log2.txt",
+        duration_override=1,
+        print_detected_duration=True,
+    ).run()
+    assert "Using duration override: 1.00 seconds" in capsys.readouterr().out
+
+    FfmpegProcess(
+        cmd,
+        ffmpeg_log_file=tmp_path / "log3.txt",
+        duration_override=1,
+        print_detected_duration=True,
+        quiet=True,
+    ).run()
+    assert capsys.readouterr().out == ""
+
+
+def test_setting_use_tqdm_attribute_validates(monkeypatch, input_file: Path, tmp_path: Path):
+    process = FfmpegProcess(["ffmpeg", "-i", input_file, tmp_path / "out.mkv"])
+    with pytest.raises(TypeError, match="use_tqdm must be a bool"):
+        process.use_tqdm = "yes"  # type: ignore[assignment]
+    monkeypatch.setitem(sys.modules, "tqdm", None)
+    with pytest.raises(FfmpegCommandError, match=r"better-ffmpeg-progress\[tqdm\]"):
+        process.use_tqdm = True
+
+
+def test_init_and_run_argument_validation(input_file: Path, tmp_path: Path):
+    cmd = ["ffmpeg", "-i", input_file, tmp_path / "out.mkv"]
+    with pytest.raises(FfmpegCommandError, match="Invalid ffmpeg_log_level"):
+        FfmpegProcess(cmd, ffmpeg_log_level="loud")
+    with pytest.raises(TypeError, match="ffmpeg_log_level"):
+        FfmpegProcess(cmd, ffmpeg_log_level=123)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="duration_override"):
+        FfmpegProcess(cmd, duration_override=True)
+    with pytest.raises(ValueError, match="duration_override"):
+        FfmpegProcess(cmd, duration_override=0)
+    with pytest.raises(ValueError, match="duration_override"):
+        FfmpegProcess(cmd, duration_override=float("inf"))
+    with pytest.raises(TypeError, match="overwrite"):
+        FfmpegProcess(cmd, overwrite="yes")  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="progress_callback"):
+        FfmpegProcess(cmd, progress_callback=123)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="on_progress"):
+        FfmpegProcess(cmd, on_progress=123)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="description"):
+        FfmpegProcess(cmd, description=123)  # type: ignore[arg-type]
+
+    process = FfmpegProcess(cmd, ffmpeg_log_file=tmp_path / "log.txt")
+    with pytest.raises(ValueError, match="timeout"):
+        process.run(timeout=0)
+    with pytest.raises(TypeError, match="timeout"):
+        process.run(timeout=True)
+
+
+def test_secondary_stdin_input_works(input_file: Path, tmp_path: Path):
+    script = (
+        "import sys\n"
+        "from better_ffmpeg_progress import FfmpegProcess\n"
+        "FfmpegProcess(\n"
+        "    ['ffmpeg', '-f', 'lavfi', '-i', 'color=c=black:size=32x32:rate=10',\n"
+        "     '-i', '-', '-shortest', '-f', 'null', '-'],\n"
+        "    ffmpeg_log_file=sys.argv[1],\n"
+        "    quiet=True,\n"
+        ").run()\n"
+    )
+    media_bytes = input_file.read_bytes()
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path / "log.txt")],
+        input=media_bytes,
+        capture_output=True,
+    )
+    assert result.returncode == 0, result.stderr.decode(errors="replace")
+
+
+def test_secondary_stdin_input_does_not_prompt_on_overwrite(tmp_path: Path):
+    existing = tmp_path / "out.mkv"
+    existing.touch()
+    process = FfmpegProcess(
+        ["ffmpeg", "-f", "lavfi", "-i", "color=size=32x32", "-i", "-", existing],
+        ffmpeg_log_file=tmp_path / "log.txt",
+    )
+    with pytest.raises(FfmpegCommandError, match="overwrite=True"):
+        process.run()
+
+
+def test_run_timeout_stops_ffmpeg(tmp_path: Path):
+    process = FfmpegProcess(
+        [
+            "ffmpeg",
+            "-re",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=duration=30:size=32x32",
+            "-f",
+            "null",
+            "-",
+        ],
+        ffmpeg_log_file=tmp_path / "log.txt",
+        duration_override=30,
+        quiet=True,
+    )
+    with pytest.raises(FfmpegProcessTimeoutError, match="timed out"):
+        process.run(timeout=0.5)
+    assert process._process is not None
+    assert process._process.poll() is not None
+
+
+def test_cancel_from_another_thread(tmp_path: Path):
+    process = FfmpegProcess(
+        [
+            "ffmpeg",
+            "-re",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=duration=30:size=32x32",
+            "-f",
+            "null",
+            "-",
+        ],
+        ffmpeg_log_file=tmp_path / "log.txt",
+        duration_override=30,
+        quiet=True,
+    )
+    timer = threading.Timer(0.5, process.cancel)
+    timer.start()
+    try:
+        with pytest.raises(FfmpegProcessInterruptedError, match="cancelled"):
+            process.run()
+    finally:
+        timer.cancel()
+    assert process._process is not None
+    assert process._process.poll() is not None
+
+
+def test_cancel_before_run_and_reuse(tmp_path: Path):
+    process = FfmpegProcess(
+        ["ffmpeg", "-f", "lavfi", "-i", "testsrc2=duration=1:size=32x32", "-f", "null", "-"],
+        ffmpeg_log_file=tmp_path / "log.txt",
+        duration_override=1,
+        quiet=True,
+    )
+    process.cancel()
+    with pytest.raises(FfmpegProcessInterruptedError, match="cancelled"):
+        process.run()
+    assert process._process is None
+
+    # A subsequent run succeeds cleanly.
+    result = process.run()
+    assert result.processed_secs > 0
+
+
+def test_unwritable_log_file_raises_ffmpeg_process_error(input_file: Path, tmp_path: Path):
+    missing_dir_log = tmp_path / "no_such_dir" / "log.txt"
+    process = FfmpegProcess(
+        ["ffmpeg", "-i", input_file, "-f", "null", "-"],
+        ffmpeg_log_file=missing_dir_log,
+        quiet=True,
+    )
+    with pytest.raises(FfmpegProcessError, match="Error starting FFmpeg process") as exc_info:
+        process.run()
+    assert exc_info.value.log_file == missing_dir_log
+
+
+def test_custom_description(input_file: Path, tmp_path: Path, capsys):
+    FfmpegProcess(
+        ["ffmpeg", "-i", input_file, "-f", "null", "-"],
+        ffmpeg_log_file=tmp_path / "log.txt",
+        description="Transcoding clip",
+    ).run()
+    assert "Transcoding clip" in capsys.readouterr().out

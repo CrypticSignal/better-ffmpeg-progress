@@ -7,16 +7,19 @@ import re
 import shlex
 import subprocess
 import sys
+import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import IO, Any, TextIO
+from urllib.parse import urlsplit
 
 from .enums import FfmpegLogLevel
 from .exceptions import (
     FfmpegCommandError,
     FfmpegProcessError,
     FfmpegProcessInterruptedError,
+    FfmpegProcessTimeoutError,
     FfmpegProcessUserCancelledError,
 )
 from .models import FfmpegProgress, FfmpegResult
@@ -30,7 +33,11 @@ from .utils import (
     is_lavfi_input,
     is_local_file_input,
     is_null_device,
+    is_pipe_input,
+    is_protocol_input,
     is_stdin_input,
+    logger,
+    normalize_command,
     probe_media,
     read_progress,
     truncate_filename,
@@ -40,13 +47,22 @@ from .utils import (
 
 _MAX_FILENAME_LENGTH = 60
 
-ProgressCallback = Callable[[float, "float | None", float], None]
+ProgressCallback = Callable[[float, float | None, float], None]
 ProgressHandler = Callable[[FfmpegProgress], None]
 
 
 def _safe_filename(name: str) -> str:
     """Replaces characters that are not valid in filenames on every OS."""
     return re.sub(r"[^\w.,-]", "_", name)
+
+
+def _require_tqdm() -> None:
+    try:
+        import tqdm  # noqa: F401
+    except ImportError:
+        raise FfmpegCommandError(
+            "use_tqdm=True requires tqdm. Install it with: pip install better-ffmpeg-progress[tqdm]"
+        ) from None
 
 
 def _parse_log_level(ffmpeg_log_level: FfmpegLogLevel | str | None) -> FfmpegLogLevel:
@@ -69,16 +85,27 @@ def _parse_log_level(ffmpeg_log_level: FfmpegLogLevel | str | None) -> FfmpegLog
         ) from None
 
 
-def _parse_duration_override(duration_override: Any) -> float:
-    if isinstance(duration_override, bool):
-        raise TypeError("duration_override must be a number of seconds, not bool")
+def _parse_positive_float(value: Any, name: str) -> float:
+    if isinstance(value, bool):
+        raise TypeError(f"{name} must be a number of seconds, not bool")
     try:
-        duration = float(duration_override)
+        parsed = float(value)
     except (TypeError, ValueError) as e:
-        raise TypeError("duration_override must be a number of seconds or None") from e
-    if not math.isfinite(duration) or duration <= 0:
-        raise ValueError("duration_override must be a finite number greater than 0")
-    return duration
+        raise TypeError(f"{name} must be a number of seconds or None") from e
+    if not math.isfinite(parsed) or parsed <= 0:
+        raise ValueError(f"{name} must be a finite number greater than 0")
+    return parsed
+
+
+def _input_display_name(input_file: str) -> str:
+    """Returns a display name for an input, stripping URL query parameters and fragments."""
+    if is_protocol_input(input_file) and "://" in input_file:
+        parts = urlsplit(input_file)
+        name = Path(parts.path).name
+        if name:
+            return name
+        return parts.netloc or input_file.split("?", 1)[0]
+    return Path(input_file).name or input_file
 
 
 def _default_log_file(command: list[str], input_flag_pos: int) -> Path:
@@ -95,15 +122,15 @@ def _default_log_file(command: list[str], input_flag_pos: int) -> Path:
     if is_local_file_input(command, input_flag_pos):
         return Path(f"{Path(input_file).name}_ffmpeg_log.txt")
     # URLs and other protocols (e.g. "pipe:0") can contain characters that are not valid in
-    # filenames, such as ":" or "?".
-    name = Path(input_file).name or input_file
+    # filenames, such as ":" or "?", and query parameters may contain sensitive tokens.
+    name = _input_display_name(input_file)
     return Path(f"{_safe_filename(name)}_ffmpeg_log.txt")
 
 
 class FfmpegProcess:
     def __init__(
         self,
-        command: list[str],
+        command: Sequence[str | os.PathLike[str]],
         ffmpeg_log_level: FfmpegLogLevel | str | None = None,
         ffmpeg_log_file: str | os.PathLike[str] | IO[Any] | None = None,
         print_detected_duration: bool = False,
@@ -114,13 +141,14 @@ class FfmpegProcess:
         progress_callback: ProgressCallback | None = None,
         delete_log_on_success: bool = False,
         on_progress: ProgressHandler | None = None,
+        description: str | None = None,
     ):
         """
         Create an FFmpeg process with progress reporting. Nothing is run until run() is called.
 
         Args:
             command:
-                FFmpeg command as a list of arguments.
+                FFmpeg command as a sequence of string or PathLike arguments.
             ffmpeg_log_level:
                 FFmpeg log level enum or case-insensitive string.
             ffmpeg_log_file:
@@ -152,9 +180,13 @@ class FfmpegProcess:
                 a regular file given by path (or the default log file).
             on_progress:
                 Like progress_callback, but called with an FfmpegProgress, which also has the
-                processing speed, frames per second, frame number, bitrate and percentage.
+                processing speed, frames per second, frame number, bitrate, percentage, ETA and
+                estimated final size.
+            description:
+                Optional custom label for the progress bar instead of "Processing '<filename>'".
         """
-        validate_ffmpeg_command(command)
+        normalized_command = normalize_command(command)
+        validate_ffmpeg_command(normalized_command)
         self._log_level = _parse_log_level(ffmpeg_log_level)
         if overwrite is not None and not isinstance(overwrite, bool):
             raise TypeError("overwrite must be True, False or None")
@@ -162,38 +194,34 @@ class FfmpegProcess:
             raise TypeError("progress_callback must be callable or None")
         if on_progress is not None and not callable(on_progress):
             raise TypeError("on_progress must be callable or None")
-        if use_tqdm:
-            try:
-                import tqdm  # noqa: F401
-            except ImportError:
-                raise FfmpegCommandError(
-                    "use_tqdm=True requires tqdm. Install it with: "
-                    "pip install better-ffmpeg-progress[tqdm]"
-                ) from None
+        if description is not None and not isinstance(description, str):
+            raise TypeError("description must be a string or None")
 
-        self._writes_to_stdout = writes_to_stdout(command)
+        self._writes_to_stdout = writes_to_stdout(normalized_command)
         if self._writes_to_stdout and os.name == "nt":
             raise FfmpegCommandError(
                 "Writing the output to standard output is not supported on Windows."
             )
 
-        self._command = list(command)
-        input_flag_pos = command.index("-i")
-        self._input_file = command[input_flag_pos + 1]
+        self._command = normalized_command
+        input_flag_pos = self._command.index("-i")
+        self._input_file = self._command[input_flag_pos + 1]
         self._input_filepath = Path(self._input_file)
         # Assumes the last argument is the output.
-        self._output_filepath = Path(command[-1])
+        self._output_filepath = Path(self._command[-1])
 
         self._ffmpeg_log_file: Path | IO[Any]
         if ffmpeg_log_file is None:
-            self._ffmpeg_log_file = _default_log_file(command, input_flag_pos)
+            self._ffmpeg_log_file = _default_log_file(self._command, input_flag_pos)
         elif isinstance(ffmpeg_log_file, (str, os.PathLike)):
             self._ffmpeg_log_file = Path(ffmpeg_log_file)
         else:
             self._ffmpeg_log_file = ffmpeg_log_file
 
         self._duration_override = (
-            _parse_duration_override(duration_override) if duration_override is not None else None
+            _parse_positive_float(duration_override, "duration_override")
+            if duration_override is not None
+            else None
         )
         self._print_detected_duration = print_detected_duration
         self._overwrite = overwrite
@@ -201,9 +229,52 @@ class FfmpegProcess:
         self._progress_callback = progress_callback
         self._on_progress = on_progress
         self._delete_log_on_success = delete_log_on_success
+        self._description = description
         self._duration_secs: float | None = None
         self._process: subprocess.Popen[bytes] | None = None
-        self.use_tqdm: bool = use_tqdm
+        self._lock = threading.Lock()
+        self._terminate_lock = threading.Lock()
+        self._cancelled = threading.Event()
+        self._use_tqdm: bool = False
+        self.use_tqdm = use_tqdm
+
+    @property
+    def use_tqdm(self) -> bool:
+        """Whether to use tqdm instead of Rich for the progress bar."""
+        return self._use_tqdm
+
+    @use_tqdm.setter
+    def use_tqdm(self, value: bool) -> None:
+        if not isinstance(value, bool):
+            raise TypeError("use_tqdm must be a bool")
+        if value:
+            _require_tqdm()
+        self._use_tqdm = value
+
+    @property
+    def duration_secs(self) -> float | None:
+        """The expected output duration in seconds detected during run(), or None if unknown."""
+        return self._duration_secs
+
+    @property
+    def log_file(self) -> Path | IO[Any]:
+        """The path or file object to which FFmpeg's stderr log is written."""
+        return self._ffmpeg_log_file
+
+    def _terminate(self, process: subprocess.Popen[bytes]) -> None:
+        with self._terminate_lock:
+            terminate_ffmpeg_process(process)
+
+    def cancel(self) -> None:
+        """
+        Requests cancellation of a running (or about-to-run) FFmpeg process from another thread.
+        FFmpeg is stopped gracefully if possible, and run() raises FfmpegProcessInterruptedError.
+        """
+        self._cancelled.set()
+        with self._lock:
+            process = self._process
+        if process is not None:
+            self._terminate(process)
 
     @property
     def _message_stream(self) -> TextIO:
@@ -213,6 +284,9 @@ class FfmpegProcess:
         """
         return sys.stderr if self._writes_to_stdout else sys.stdout
 
+    def _uses_stdin_input(self) -> bool:
+        return any(is_stdin_input(path) for _, path in get_inputs(self._command))
+
     def _get_output_duration(self) -> float | None:
         """Returns the expected duration of the output in seconds, or None if it is unknown."""
         inputs = get_inputs(self._command)
@@ -221,11 +295,11 @@ class FfmpegProcess:
         frame_rate: float | None = None
         if self._duration_override is not None:
             input_duration_secs: float | None = self._duration_override
-        elif is_stdin_input(first_input):
-            # Running FFprobe on standard input would consume data that is meant for FFmpeg.
+        elif is_pipe_input(first_input):
+            # Running FFprobe on standard input or a pipe would consume data meant for FFmpeg.
             input_duration_secs = None
         else:
-            info = probe_media(first_input, first_options, ffprobe=ffprobe)
+            info = probe_media(first_input, first_options, ffprobe=ffprobe, warn_if_unknown=False)
             input_duration_secs, frame_rate = info.duration, info.frame_rate
 
         # With -shortest, the output ends with the shortest input.
@@ -233,8 +307,8 @@ class FfmpegProcess:
         if "-shortest" in self._command:
             other_durations = [
                 None
-                if is_stdin_input(path)
-                else probe_media(path, options, ffprobe=ffprobe).duration
+                if is_pipe_input(path)
+                else probe_media(path, options, ffprobe=ffprobe, warn_if_unknown=False).duration
                 for options, path in inputs[1:]
             ]
 
@@ -244,9 +318,14 @@ class FfmpegProcess:
             self._command, input_duration_secs, other_durations, frame_rate
         )
 
-        if self._print_detected_duration or (
-            self._duration_override is not None and not self._quiet
+        if (
+            duration_secs is None
+            and self._duration_override is None
+            and not is_pipe_input(first_input)
         ):
+            logger.warning("Could not determine the duration of '%s'.", first_input)
+
+        if self._print_detected_duration and not self._quiet:
             stream = self._message_stream
             if input_duration_secs is not None:
                 label = (
@@ -295,7 +374,7 @@ class FfmpegProcess:
             raise FfmpegCommandError(
                 f"Output file {self._output_filepath} already exists and overwriting is disabled."
             )
-        if is_stdin_input(self._input_file):
+        if self._uses_stdin_input():
             # Prompting would read from standard input, which carries FFmpeg's input.
             raise FfmpegCommandError(
                 f"Output file {self._output_filepath} already exists. Pass "
@@ -340,9 +419,16 @@ class FfmpegProcess:
             *self._command[1:],
         ]
 
-    def run(self, print_command: bool = False) -> FfmpegResult:
+    def run(self, print_command: bool = False, timeout: float | None = None) -> FfmpegResult:
         """
         Runs FFmpeg and shows its progress until it exits.
+
+        Args:
+            print_command:
+                Print the FFmpeg command being executed.
+            timeout:
+                Maximum number of seconds to allow FFmpeg to run before stopping it and raising
+                FfmpegProcessTimeoutError. None (the default) means no timeout.
 
         Returns:
             An FfmpegResult with how long FFmpeg ran for and the size of the output.
@@ -350,15 +436,20 @@ class FfmpegProcess:
         Raises:
             FfmpegProcessError: If FFmpeg fails, or cannot be started. Its returncode and
                 log_file attributes are set when available.
-            FfmpegProcessInterruptedError: If Ctrl+C is pressed. FFmpeg is stopped first.
+            FfmpegProcessInterruptedError: If Ctrl+C is pressed or cancel() is called. FFmpeg is
+                stopped first.
+            FfmpegProcessTimeoutError: If FFmpeg does not finish within timeout seconds.
         """
+        parsed_timeout = _parse_positive_float(timeout, "timeout") if timeout is not None else None
+
+        if self._cancelled.is_set():
+            self._cancelled.clear()
+            raise FfmpegProcessInterruptedError(
+                "FFmpeg process cancelled.", log_file=self._ffmpeg_log_file
+            )
+
         overwrite_args = self._overwrite_args()
         self._duration_secs = self._get_output_duration()
-
-        if isinstance(self._ffmpeg_log_file, Path):
-            log_file: Any = open(self._ffmpeg_log_file, "w", encoding="utf-8")
-        else:
-            log_file = contextlib.nullcontext(self._ffmpeg_log_file)
 
         # FFmpeg's progress is read from a pipe. On POSIX, a separate pipe is used, so FFmpeg's
         # standard output stays free for the output (e.g. "-f mpegts -"). On Windows, where
@@ -390,7 +481,7 @@ class FfmpegProcess:
         # FFmpeg's input, give it a pipe instead, so it does not consume data meant for this
         # program or change the terminal's settings. Writing "q" to the pipe stops FFmpeg
         # cleanly (see terminate_ffmpeg_process).
-        stdin = None if is_stdin_input(self._input_file) else subprocess.PIPE
+        stdin = None if self._uses_stdin_input() else subprocess.PIPE
 
         ffmpeg_command = self._build_command(progress_url, overwrite_args)
         if print_command:
@@ -398,11 +489,27 @@ class FfmpegProcess:
 
         start_time = time.monotonic()
         try:
-            # FFmpeg keeps its own handle to the log file, so it can be closed here.
-            with log_file as stderr:
-                self._process = subprocess.Popen(
-                    ffmpeg_command, stdin=stdin, stderr=stderr, **popen_kwargs
-                )
+            with contextlib.ExitStack() as stack:
+                if isinstance(self._ffmpeg_log_file, Path):
+                    stderr: Any = stack.enter_context(
+                        open(self._ffmpeg_log_file, "w", encoding="utf-8")
+                    )
+                else:
+                    stderr = self._ffmpeg_log_file
+
+                with self._lock:
+                    if self._cancelled.is_set():
+                        self._cancelled.clear()
+                        raise FfmpegProcessInterruptedError(
+                            "FFmpeg process cancelled.", log_file=self._ffmpeg_log_file
+                        )
+                    self._process = subprocess.Popen(
+                        ffmpeg_command, stdin=stdin, stderr=stderr, **popen_kwargs
+                    )
+        except FfmpegProcessInterruptedError:
+            if read_fd is not None:
+                os.close(read_fd)
+            raise
         except Exception as e:
             if read_fd is not None:
                 os.close(read_fd)
@@ -415,6 +522,7 @@ class FfmpegProcess:
             if write_fd is not None:
                 os.close(write_fd)
 
+        assert self._process is not None
         process = self._process
         if read_fd is not None:
             progress_stream: IO[bytes] = os.fdopen(read_fd, "rb")
@@ -422,10 +530,28 @@ class FfmpegProcess:
             assert process.stdout is not None
             progress_stream = process.stdout
 
-        filename = truncate_filename(self._input_filepath.name, _MAX_FILENAME_LENGTH)
+        filename = truncate_filename(_input_display_name(self._input_file), _MAX_FILENAME_LENGTH)
         display = make_display(
-            filename, self._duration_secs, self._message_stream, self._quiet, self.use_tqdm
+            filename,
+            self._duration_secs,
+            self._message_stream,
+            self._quiet,
+            self.use_tqdm,
+            description=self._description,
         )
+
+        timed_out = threading.Event()
+        timer: threading.Timer | None = None
+        if parsed_timeout is not None:
+
+            def _on_timeout() -> None:
+                timed_out.set()
+                with contextlib.suppress(FfmpegProcessError):
+                    self._terminate(process)
+
+            timer = threading.Timer(parsed_timeout, _on_timeout)
+            timer.daemon = True
+            timer.start()
 
         try:
             # The progress output must always be read, even if it is not displayed: once the
@@ -449,23 +575,47 @@ class FfmpegProcess:
                 refused_to_overwrite = (
                     returncode == 0 and not reported_progress and "-n" in ffmpeg_command
                 )
-                if returncode == 0 and not refused_to_overwrite:
+                if (
+                    returncode == 0
+                    and not refused_to_overwrite
+                    and not timed_out.is_set()
+                    and not self._cancelled.is_set()
+                ):
                     display.complete(progress.size_mb)
         except KeyboardInterrupt as e:
-            terminate_ffmpeg_process(process)
+            self._terminate(process)
             raise FfmpegProcessInterruptedError(
                 "[KeyboardInterrupt] FFmpeg process cancelled.",
                 returncode=process.returncode,
                 log_file=self._ffmpeg_log_file,
             ) from e
         except BaseException:
-            # e.g. an exception raised by progress_callback.
-            terminate_ffmpeg_process(process)
+            # e.g. an exception raised by progress_callback or on_progress.
+            self._terminate(process)
             raise
         finally:
+            if timer is not None:
+                timer.cancel()
+            was_cancelled = self._cancelled.is_set()
+            self._cancelled.clear()
             if process.stdin is not None:
                 with contextlib.suppress(OSError):
                     process.stdin.close()
+
+        if timed_out.is_set():
+            raise FfmpegProcessTimeoutError(
+                f"FFmpeg process timed out after {parsed_timeout} seconds. "
+                + build_failure_message(self._ffmpeg_log_file),
+                returncode=process.returncode,
+                log_file=self._ffmpeg_log_file,
+            )
+
+        if was_cancelled:
+            raise FfmpegProcessInterruptedError(
+                "FFmpeg process cancelled.",
+                returncode=process.returncode,
+                log_file=self._ffmpeg_log_file,
+            )
 
         if refused_to_overwrite:
             raise FfmpegCommandError(

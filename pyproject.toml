@@ -27,6 +27,8 @@ classifiers = [
 
 [project.urls]
 Homepage = "https://github.com/CrypticSignal/better-ffmpeg-progress"
+Repository = "https://github.com/CrypticSignal/better-ffmpeg-progress"
+Issues = "https://github.com/CrypticSignal/better-ffmpeg-progress/issues"
 Changelog = "https://github.com/CrypticSignal/better-ffmpeg-progress/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]

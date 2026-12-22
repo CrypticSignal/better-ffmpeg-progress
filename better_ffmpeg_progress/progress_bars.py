@@ -1,10 +1,10 @@
 from __future__ import annotations
 
-import shutil
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, TextIO
 
-from .utils import estimate_final_size_mb
+from .exceptions import FfmpegCommandError
+from .models import estimate_final_size_mb
 
 if TYPE_CHECKING:
     from rich.progress import Progress, TaskID
@@ -41,6 +41,12 @@ def _with_size(text: str, current_size_mb: float, estimated_size_mb: float | Non
     return f"{text} {size}" if size else text
 
 
+def _make_labels(filename: str, done_mark: str, description: str | None) -> tuple[str, str]:
+    if description is not None:
+        return description, f"{done_mark} {description}"
+    return f"Processing '{filename}'", f"{done_mark} Processed '{filename}'"
+
+
 class ProgressDisplay:
     """
     Shows the progress of FFmpeg. Used as a context manager: update() is called each time FFmpeg
@@ -69,22 +75,29 @@ class ProgressDisplay:
 class TextDisplay(ProgressDisplay):
     """Used when the duration is unknown, so percentage progress cannot be shown."""
 
-    def __init__(self, filename: str, stream: TextIO) -> None:
-        self._filename = filename
+    def __init__(self, filename: str, stream: TextIO, description: str | None = None) -> None:
         self._stream = stream
-        self._done = _done_mark(stream)
+        done = _done_mark(stream)
+        self._active_label, self._completed_label = _make_labels(filename, done, description)
 
     def __enter__(self) -> TextDisplay:
-        print(f"Processing '{self._filename}'...", file=self._stream, flush=True)
+        print(f"{self._active_label}...", file=self._stream, flush=True)
         return self
 
     def complete(self, size_mb: float) -> None:
-        print(f"{self._done} Processed '{self._filename}'", file=self._stream, flush=True)
+        print(_with_size(self._completed_label, size_mb, None), file=self._stream, flush=True)
 
 
 class RichDisplay(ProgressDisplay):
-    def __init__(self, filename: str, duration_secs: float, stream: TextIO) -> None:
+    def __init__(
+        self,
+        filename: str,
+        duration_secs: float,
+        stream: TextIO,
+        description: str | None = None,
+    ) -> None:
         from rich.console import Console
+        from rich.markup import escape
         from rich.progress import (
             BarColumn,
             Progress,
@@ -94,10 +107,12 @@ class RichDisplay(ProgressDisplay):
             TimeRemainingColumn,
         )
 
-        self._filename = filename
         self._duration_secs = duration_secs
-        self._description = f"Processing '{filename}'"
-        self._done = _done_mark(stream)
+        done = _done_mark(stream)
+        active_label, completed_label = _make_labels(filename, done, description)
+        # Escape brackets in filenames/descriptions so Rich does not parse them as markup tags.
+        self._description = escape(active_label)
+        self._completed_description = escape(completed_label)
         self._progress_bar: Progress = Progress(
             TextColumn("[progress.description]{task.description}"),
             BarColumn(),
@@ -138,27 +153,43 @@ class RichDisplay(ProgressDisplay):
         self._progress_bar.update(
             self._task_id,
             completed=self._duration_secs,
-            description=_with_size(f"{self._done} Processed '{self._filename}'", size_mb, None),
+            description=_with_size(self._completed_description, size_mb, None),
         )
 
 
 class TqdmDisplay(ProgressDisplay):
-    def __init__(self, filename: str, duration_secs: float, stream: TextIO) -> None:
-        from tqdm import tqdm
+    def __init__(
+        self,
+        filename: str,
+        duration_secs: float,
+        stream: TextIO,
+        description: str | None = None,
+    ) -> None:
+        try:
+            from tqdm import tqdm as tqdm_cls
+        except ImportError:
+            raise FfmpegCommandError(
+                "use_tqdm=True requires tqdm. Install it with: "
+                "pip install better-ffmpeg-progress[tqdm]"
+            ) from None
 
-        self._filename = filename
+        self._tqdm_cls = tqdm_cls
         self._duration_secs = duration_secs
-        self._done = _done_mark(stream)
-        terminal_width = shutil.get_terminal_size(fallback=(80, 24)).columns
-        self._progress_bar: tqdm[Any] = tqdm(
+        self._stream = stream
+        done = _done_mark(stream)
+        self._active_label, self._completed_label = _make_labels(filename, done, description)
+        self._progress_bar: tqdm[Any] | None = None
+
+    def __enter__(self) -> TqdmDisplay:
+        self._progress_bar = self._tqdm_cls(
             mininterval=0.5,
-            total=duration_secs,
-            desc=f"Processing '{filename}'",
-            ncols=80,
-            dynamic_ncols=terminal_width < 80,
+            total=self._duration_secs,
+            desc=self._active_label,
+            dynamic_ncols=True,
             bar_format="{desc} {bar} {percentage:.1f}% [{elapsed}<{remaining}, {rate_fmt}{postfix}]",
-            file=stream,
+            file=self._stream,
         )
+        return self
 
     def __exit__(
         self,
@@ -166,19 +197,23 @@ class TqdmDisplay(ProgressDisplay):
         exc: BaseException | None,
         tb: TracebackType | None,
     ) -> None:
-        self._progress_bar.close()
+        if self._progress_bar is not None:
+            self._progress_bar.close()
 
     def update(self, secs: float, size_mb: float) -> None:
-        self._progress_bar.n = secs
-        # set_postfix_str refreshes the bar.
+        assert self._progress_bar is not None
         self._progress_bar.set_postfix_str(
-            _format_size(size_mb, estimate_final_size_mb(size_mb, secs, self._duration_secs))
+            _format_size(size_mb, estimate_final_size_mb(size_mb, secs, self._duration_secs)),
+            refresh=False,
         )
+        self._progress_bar.update(max(secs - self._progress_bar.n, 0.0))
 
     def complete(self, size_mb: float) -> None:
-        self._progress_bar.n = self._duration_secs
-        self._progress_bar.set_description(f"{self._done} Processed '{self._filename}'")
-        self._progress_bar.set_postfix_str(_format_size(size_mb, None))
+        assert self._progress_bar is not None
+        self._progress_bar.set_description(self._completed_label, refresh=False)
+        self._progress_bar.set_postfix_str(_format_size(size_mb, None), refresh=False)
+        self._progress_bar.update(max(self._duration_secs - self._progress_bar.n, 0.0))
+        self._progress_bar.refresh()
 
 
 def make_display(
@@ -187,11 +222,12 @@ def make_display(
     stream: TextIO,
     quiet: bool,
     use_tqdm: bool,
+    description: str | None = None,
 ) -> ProgressDisplay:
     if quiet:
         return ProgressDisplay()
     if not duration_secs:
-        return TextDisplay(filename, stream)
+        return TextDisplay(filename, stream, description=description)
     if use_tqdm:
-        return TqdmDisplay(filename, duration_secs, stream)
-    return RichDisplay(filename, duration_secs, stream)
+        return TqdmDisplay(filename, duration_secs, stream, description=description)
+    return RichDisplay(filename, duration_secs, stream, description=description)

@@ -32,4 +32,4 @@ try:
 
     process.run()
 except FfmpegProcessError as e:
-    print(f"An error occurred when running the better-ffmpeg-process package:\n{e}")
+    print(f"An error occurred when running the better-ffmpeg-progress package:\n{e}")

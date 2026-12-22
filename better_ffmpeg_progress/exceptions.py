@@ -36,3 +36,7 @@ class FfmpegProcessUserCancelledError(FfmpegProcessError):
 
 class FfmpegProcessInterruptedError(FfmpegProcessError):
     pass
+
+
+class FfmpegProcessTimeoutError(FfmpegProcessError):
+    pass

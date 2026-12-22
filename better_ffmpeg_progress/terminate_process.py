@@ -1,9 +1,11 @@
 import ctypes
+import functools
 import os
 import signal
 import subprocess
 import sys
 from collections.abc import Callable
+from typing import Any
 
 from .exceptions import FfmpegProcessError
 from .utils import logger
@@ -76,6 +78,25 @@ def terminate_ffmpeg_process(process: subprocess.Popen[bytes]) -> None:
         ) from None
 
 
+@functools.lru_cache(maxsize=1)
+def _load_prctl() -> Any | None:
+    if not sys.platform.startswith("linux"):
+        return None
+    try:
+        prctl = ctypes.CDLL(None, use_errno=True).prctl
+    except (OSError, AttributeError):
+        return None
+    prctl.argtypes = [
+        ctypes.c_int,
+        ctypes.c_ulong,
+        ctypes.c_ulong,
+        ctypes.c_ulong,
+        ctypes.c_ulong,
+    ]
+    prctl.restype = ctypes.c_int
+    return prctl
+
+
 def parent_death_signal_setter() -> Callable[[], None] | None:
     """
     On Linux, returns a function to run in the FFmpeg process before it starts (Popen's
@@ -83,16 +104,13 @@ def parent_death_signal_setter() -> Callable[[], None] | None:
     killed with SIGKILL. FFmpeg then stops and finishes writing the output file. Otherwise, or if
     prctl() is not available, returns None.
     """
-    if not sys.platform.startswith("linux"):
-        return None
-    try:
-        prctl = ctypes.CDLL(None, use_errno=True).prctl
-    except (OSError, AttributeError):
+    prctl = _load_prctl()
+    if prctl is None:
         return None
     parent_pid = os.getpid()
 
     def set_parent_death_signal() -> None:
-        prctl(_PR_SET_PDEATHSIG, signal.SIGTERM)
+        prctl(_PR_SET_PDEATHSIG, signal.SIGTERM, 0, 0, 0)
         # If this process exited before prctl() was called, the signal would never be sent.
         if os.getppid() != parent_pid:
             os.kill(os.getpid(), signal.SIGTERM)
