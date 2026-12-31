@@ -579,9 +579,9 @@ def read_progress(lines: Iterable[bytes], duration_secs: float | None) -> Iterat
             fields[key] = number
 
 
-# Matches FFmpeg's time duration syntax: [-][HH:]MM:SS[.m...] or [-]S+[.m...][s|ms|us]
+# Matches FFmpeg's time duration syntax: [-][HH:]MM:SS[.m...] or [+-]S+[.m...][s|ms|us]
 _SEXAGESIMAL_RE = re.compile(r"^(-)?(?:(\d+):)?(\d+):(\d+(?:\.\d*)?)$")
-_SECONDS_RE = re.compile(r"^(-)?(\d+(?:\.\d*)?|\.\d+)(s|ms|us)?$")
+_SECONDS_RE = re.compile(r"^([+-])?(\d+(?:\.\d*)?|\.\d+)(s|ms|us)?$")
 _TRIM_OPTIONS = ("-ss", "-sseof", "-t", "-to")
 
 
@@ -602,7 +602,7 @@ def parse_ffmpeg_time(value: str) -> float | None:
     if match:
         sign, number, unit = match.groups()
         total = float(number) / {None: 1, "s": 1, "ms": 1e3, "us": 1e6}[unit]
-        return -total if sign else total
+        return -total if sign == "-" else total
 
     return None
 
